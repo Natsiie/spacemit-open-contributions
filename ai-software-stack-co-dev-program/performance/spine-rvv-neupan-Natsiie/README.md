@@ -17,7 +17,7 @@
 | **编译器与选项** | `g++ (Bianbu 15.2.0-16ubuntu1bb5) 15.2.0`，`-O3 -march=rv64gcv_zba_zbb`（官方单测开启 `_zfh_zvfh`） |
 | **运行时与绑核** | **A100 核**：板载 `SpeRT`（`/usr/lib/libspert.so.0.6.3`）`spine_require_stream_with_config(1, &core=8)` 固定单核 `CPU 8`<br>**X100 核**：`taskset -c 0` 固定单核 `CPU 0` |
 | **上游代码基线** | `spacemit-com/spine-kernel` 最新主干 commit `ca3f8b0`<br>`hanruihua/NeuPAN` commit `62d5928`（预训练权重 `example/model/diff_robot_default/model_5000.pth`） |
-| **代码分支与上游 PR** | - **PR 1（`spe_layernorm_nc`）**：[`Natsiie/spine-kernel@feat/layernorm-nc-short-row`](https://github.com/Natsiie/spine-kernel/tree/feat/layernorm-nc-short-row)（commit `1e2ccfd`）<br>- **PR 2（`_spe_unary_f32f32_tanh`）**：[`Natsiie/spine-kernel@feat/unary-tanh-rvv`](https://github.com/Natsiie/spine-kernel/tree/feat/unary-tanh-rvv)（commit `67f5341`） |
+| **关联上游 PR** | - **PR 1（`spe_layernorm_nc`）**：[spacemit-com/spine-kernel#21](https://github.com/spacemit-com/spine-kernel/pull/21)（commit `1e2ccfd`）<br>- **PR 2（`_spe_unary_f32f32_tanh`）**：[spacemit-com/spine-kernel#22](https://github.com/spacemit-com/spine-kernel/pull/22)（commit `67f5341`） |
 
 ---
 
@@ -25,12 +25,12 @@
 
 从真实机器人实时局部规划模型 `hanruihua/NeuPAN`（6 层 `ObsPointNet`，特征维 `C = 32`，单帧点云 `N = 1100`）在 SpacemiT K3 异宽拓扑（`X100 VLEN=256` + `A100 VLEN=1024`）上的部署痛点出发，分 **4 个相互独立、互不混淆的模块** 完成优化与边界实测：
 
-### 贡献一（独立上游 PR 1）：`SpineKernel` `spe_layernorm_nc<float>` VLA 四级寄存器驻留优化
+### 贡献一（独立上游 [PR #21](https://github.com/spacemit-com/spine-kernel/pull/21)）：`SpineKernel` `spe_layernorm_nc<float>` VLA 四级寄存器驻留优化
 - **改动文件**：`src/rvv/spe_norm_nc.cc`（基于最新主干 `ca3f8b0`）
 - **发现的跨宽度退化问题**：在 `1100 × 32` 下，最新主干 `ca3f8b0` 的 `LayerRows` 固定使用 `e32m4` 并在 `ReduceSum` 中对 `vfredosum_vs_f32m4` 拉满 `VLMAX`，导致向量宽度大 4 倍的 **A100（`468.10 µs`）反而比 X100（`113.49 µs`）慢 4.12×**（`VLMAX(e32m4)=128` 造成 75% 拍数对 `0.0` 做串行归约，叠加两趟输入读取、`gamma/beta` 每 2 行重载及未融合 `vfmadd`）。
 - **优化方案**：在连续通道 FP32 路径引入严格 VLA 四级自适应分派（`c ≤ VLMAX(e32m1)` 4 行单趟驻留 11/32 寄存器 → `e32m2` 4 行 21/32 → `e32m4` 2 行 25/32 → 宽行 2 行分块），`gamma/beta` 提至行循环外、精准有效 `vl = c` 硬件树形归约 `vfredusum`、完整保留上游双精度矩方差相减语义（严格通过 `F32UsesUpstreamMomentVariance` / `MomentSubtractionUsesDoublePrecision`）与硬件单指令 `fsqrt.d`（0 向量溢出、0 `sqrt@plt`），支持任意 `row_stride`、`beta == nullptr`、`in == out` 原地别名与 `C == 1` 标量回退。
 
-### 贡献二（独立上游 PR 2）：`SpineKernel` `_spe_unary_f32f32_tanh` VLA 双分流与 `vfrec7 + 2NR` 优化
+### 贡献二（独立上游 [PR #22](https://github.com/spacemit-com/spine-kernel/pull/22)）：`SpineKernel` `_spe_unary_f32f32_tanh` VLA 双分流与 `vfrec7 + 2NR` 优化
 - **改动文件**：`src/rvv/inner-kernel/spe_unary_inner_kernel.h`（基于最新主干 `ca3f8b0`）
 - **微架构根因与消融发现**：原版使用 `e32m8` 内联汇编（仅剩 4 组寄存器），每轮循环反复执行 11 次 `vfmv.v.f`（搬运 88 个物理寄存器）+ 未流水化长延迟 `vfdiv.vv`。K3 消融实验证实 **`vfdiv.vv` 独占 ~70% 耗时**：单去 `vfmv.v.f` 仅提速 `1.01×`，换 `vfrec7.v + 2 轮残差牛顿迭代` 后瞬间跃升至 **`3.03×`**，叠加 8 常数循环外常驻与 4 路 ILP 后进一步冲至 **`3.50×`**。
 - **优化方案**：改用干净的 RVV 1.0 C Intrinsics，保留原 `SpeTanhConstants_RVV` 13/6 阶有理逼近系数，将第一步拆为标量乘加省出 4 个向量槽位，循环外常驻 8 常数（0 溢出），并用 **`vfrec7.v` + 2 轮残差 NR**（第二轮借 `vfnmsub` 原地覆写已死亡的 `q` 省掉 `vmv`）替代 `vfdiv.vv`；按 `VLMAX(e32m1) >= 16` 做严格 VLA 双分流（A100 走 4 路 `e32m1`，X100 走交错 `e32m2`）。
