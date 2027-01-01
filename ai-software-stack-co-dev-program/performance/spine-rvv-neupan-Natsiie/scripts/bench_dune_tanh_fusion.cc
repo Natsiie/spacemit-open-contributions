@@ -1,4 +1,4 @@
-#include "spe_layernorm_nc_opt_efb6119.h"
+#include "spe_kernel_cxx.h"
 #include "tanh_rvv_opt.h"
 
 #include <riscv_vector.h>
@@ -23,6 +23,14 @@
 #endif
 
 namespace sk_rvv = mlir::speir::spekernel::rvv;
+
+static inline void run_spine_ln_f32(const float* in, const float* gamma, const float* beta,
+                                    float* out, int64_t n, int64_t c, double eps) {
+    const int64_t rb = c * static_cast<int64_t>(sizeof(float));
+    sk_rvv::spe_layernorm_nc<float>(const_cast<float*>(in), 0, rb, sizeof(float),
+                                    const_cast<float*>(gamma), 0, const_cast<float*>(beta), 0,
+                                    out, 0, rb, sizeof(float), n, c, static_cast<float>(eps), nullptr);
+}
 
 static inline void do_not_optimize(const float* p) {
     __asm__ volatile("" : : "r"(p) : "memory");
@@ -281,7 +289,7 @@ __attribute__((noinline)) static void layernorm_tanh_fused_f32(
             __riscv_vse32_v_f32m4(out + row * c, tanh_inline_m4(x, vl), vl);
         }
     } else {
-        sk_rvv::_spe_layernorm_nc_f32(in, gamma, beta, out, nullptr, nullptr, n, c, eps);
+        run_spine_ln_f32(in, gamma, beta, out, n, c, eps);
         tanh_rvv_vla_opt(out, out, n * c);
     }
 }
@@ -423,7 +431,7 @@ static Breakdown dune_forward(const float* in, const DuneWeights& w,
         if (mode == 3) {
             layernorm_tanh_fused_f32(src, g, b, dst, n, 32, eps);
         } else {
-            sk_rvv::_spe_layernorm_nc_f32(src, g, b, dst, nullptr, nullptr, n, 32, eps);
+            run_spine_ln_f32(src, g, b, dst, n, 32, eps);
             if (mode == 0) tanh_scalar(dst, dst, n * 32);
             else if (mode == 1) tanh_proto::tanh_f32_baseline(dst, dst, n * 32);
             else tanh_rvv_vla_opt(dst, dst, n * 32);
@@ -573,7 +581,7 @@ static void worker(int64_t, void* p) { auto* wp = static_cast<WP*>(p); wp->rc = 
 #endif
 
 int main(int argc, char** argv) {
-    Args a{"prototype/neupan_dune_weights.bin", "", 20};
+    Args a{"./neupan_dune_weights.bin", "", 20};
     if (argc > 1) a.weights = argv[1];
     if (argc > 2) a.csv = argv[2];
     if (argc > 3) a.rounds = std::atoi(argv[3]);

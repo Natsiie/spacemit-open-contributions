@@ -1,5 +1,5 @@
 // Direct 20-round AB/BA benchmark comparing upstream origin/main (ca3f8b0)
-// rvv::spe_layernorm_nc<float> vs our PR 1 (be9e82c) rvv::spe_layernorm_nc<float>
+// rvv::spe_layernorm_nc<float> vs our PR 1 (f5495f4) rvv::spe_layernorm_nc<float>
 // on SpacemiT K3 A100 (CPU 8 via SpeRT) and X100 (CPU 0).
 
 #include "spe_kernel_cxx.h"
@@ -70,7 +70,7 @@ struct Args { const char* csv; int rounds; };
 static int run_bench(const Args& args) {
     const int cpu = sched_getcpu();
     const size_t vlenb = __riscv_vlenb();
-    std::printf("=== SpineKernel ca3f8b0 vs PR1 (be9e82c) spe_layernorm_nc<float> AB/BA ===\n");
+    std::printf("=== SpineKernel ca3f8b0 vs PR1 (f5495f4) spe_layernorm_nc<float> AB/BA ===\n");
     std::printf("CPU=%d | VLEN=%zu bits | VLMAX(m1)=%zu | rounds=%d (AB/BA)\n\n",
                 cpu, vlenb * 8, __riscv_vsetvlmax_e32m1(), args.rounds);
 
@@ -87,11 +87,11 @@ static int run_bench(const Args& args) {
     std::ofstream csv;
     if (args.csv && args.csv[0]) {
         csv.open(args.csv);
-        csv << "cpu,vlen_bits,shape,n,c,round,order,base_ca3f8b0_us,opt_be9e82c_us,err_base,err_opt\n";
+        csv << "cpu,vlen_bits,shape,n,c,round,order,base_ca3f8b0_us,opt_pr21_f5495f4_us,err_base,err_opt\n";
     }
 
     std::printf("%-10s | %26s | %26s | Speedup | Err(base/opt)\n",
-                "Shape", "Base ca3f8b0 Mean/P50/P99", "Opt be9e82c Mean/P50/P99");
+                "Shape", "Base ca3f8b0 Mean/P50/P99", "Opt f5495f4 Mean/P50/P99");
     std::printf("-----------+----------------------------+----------------------------+---------+--------------\n");
 
     std::mt19937 rng(2027);

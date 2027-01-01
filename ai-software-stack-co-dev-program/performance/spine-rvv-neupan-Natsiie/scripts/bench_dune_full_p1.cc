@@ -1,5 +1,5 @@
-#include "spe_layernorm_nc_opt_efb6119.h"
-#include "tanh_rvv_opt.h"
+#include "spe_kernel_cxx.h"
+#include "inner-kernel/spe_unary_inner_kernel.h"
 
 #include <riscv_vector.h>
 
@@ -24,41 +24,46 @@
 
 namespace sk_rvv = mlir::speir::spekernel::rvv;
 
+// Exact upstream ca3f8b0 baseline vs PR #21 (f5495f4) LayerNorm symbols
+extern "C" void spe_ln_base_f32(void* in, int64_t in_off, int64_t in_rs, int64_t in_cs,
+                                void* gamma, int64_t g_off, void* beta, int64_t b_off,
+                                void* out, int64_t out_off, int64_t out_rs, int64_t out_cs,
+                                int64_t n, int64_t c, float eps);
+extern "C" void spe_ln_opt_f32(void* in, int64_t in_off, int64_t in_rs, int64_t in_cs,
+                               void* gamma, int64_t g_off, void* beta, int64_t b_off,
+                               void* out, int64_t out_off, int64_t out_rs, int64_t out_cs,
+                               int64_t n, int64_t c, float eps);
+
 static inline void do_not_optimize(const float* p) {
     __asm__ volatile("" : : "r"(p) : "memory");
 }
 
 // ============================================================================
-// Baseline PR0 helpers (Original SpineKernel LN + Scalar Tanh + 1-row Linear)
+// Baseline PR0 helpers (Original SpineKernel ca3f8b0 LN + Scalar Tanh + 1-row Linear)
 // ============================================================================
 static inline void run_baseline_ln(const void* in, const void* gamma, const void* beta, void* out,
                                    int64_t n, int64_t c, double eps) {
-    const auto* in_p = reinterpret_cast<const int8_t*>(in);
-    auto* out_p      = reinterpret_cast<int8_t*>(out);
     const int64_t rb = c * static_cast<int64_t>(sizeof(float));
-    int64_t ni       = 0;
-    for (; ni + 1 < n; ni += 2) {
-        sk_rvv::_spe_layernorm_nc_f32_2row(in_p, in_p + rb, gamma, beta, out_p, out_p + rb,
-                                           nullptr, nullptr, nullptr, nullptr, c, eps);
-        in_p += 2 * rb;
-        out_p += 2 * rb;
-    }
-    if (ni < n) {
-        sk_rvv::_spe_layernorm_nc_f32_1row(in_p, in_p, gamma, beta, out_p, nullptr, nullptr, c, eps);
-    }
+    spe_ln_base_f32(const_cast<void*>(in), 0, rb, sizeof(float),
+                    const_cast<void*>(gamma), 0, const_cast<void*>(beta), 0,
+                    out, 0, rb, sizeof(float), n, c, static_cast<float>(eps));
+}
+
+static inline void run_pr21_opt_ln(const void* in, const void* gamma, const void* beta, void* out,
+                                   int64_t n, int64_t c, double eps) {
+    const int64_t rb = c * static_cast<int64_t>(sizeof(float));
+    spe_ln_opt_f32(const_cast<void*>(in), 0, rb, sizeof(float),
+                   const_cast<void*>(gamma), 0, const_cast<void*>(beta), 0,
+                   out, 0, rb, sizeof(float), n, c, static_cast<float>(eps));
 }
 
 static void tanh_scalar(const float* in, float* out, int64_t count) {
     for (int64_t i = 0; i < count; ++i) out[i] = std::tanh(in[i]);
 }
 
-// Exact VLA 2-tier Tanh matching spine-kernel feat/unary-tanh-rvv (abf555b)
-static void tanh_rvv_vla_opt(const float* in, float* out, int64_t size) {
-    if (__riscv_vsetvlmax_e32m1() >= 16) {
-        tanh_proto::tanh_f32_v3_m1x4_nr2(in, out, size);
-    } else {
-        tanh_proto::tanh_f32_v2_m2_nr2(in, out, size);
-    }
+// Exact PR #22 (9ffbbcc) _spe_unary_f32f32_tanh
+static inline void tanh_rvv_vla_opt(const float* in, float* out, int64_t size) {
+    sk_rvv::pointwise_detail::_spe_unary_f32f32_tanh(in, out, size);
 }
 
 static void relu_rvv(float* x, int64_t count) {
@@ -463,7 +468,7 @@ static BD run_stage(const float* in, const DuneWeights& w, float* a, float* b, f
     auto do_ln = [&](const float* x, const std::vector<float>& g, const std::vector<float>& bias, float* y) {
         auto t0 = std::chrono::steady_clock::now();
         if (stage == 0) run_baseline_ln(x, g.data(), bias.data(), y, n, 32, eps);
-        else            sk_rvv::_spe_layernorm_nc_f32(x, g.data(), bias.data(), y, nullptr, nullptr, n, 32, eps);
+        else            run_pr21_opt_ln(x, g.data(), bias.data(), y, n, 32, eps);
         auto t1 = std::chrono::steady_clock::now();
         bd.ln_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
     };
@@ -624,7 +629,7 @@ static void worker(int64_t, void* p) { auto* wp = static_cast<WP*>(p); wp->rc = 
 #endif
 
 int main(int argc, char** argv) {
-    Args a{"prototype/neupan_dune_weights.bin", "", 20};
+    Args a{"./neupan_dune_weights.bin", "", 20};
     if (argc > 1) a.wpath = argv[1];
     if (argc > 2) a.csv = argv[2];
     if (argc > 3) a.rounds = std::atoi(argv[3]);
